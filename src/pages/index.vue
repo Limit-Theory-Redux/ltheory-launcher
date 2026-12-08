@@ -51,7 +51,7 @@
         </div>
       </div>
 
-      <div v-if="settingsOpen" class="min-h-[268px]">
+      <div v-if="settingsOpen" class="-mr-2 max-h-[calc(100vh-190px)] min-h-[268px] overflow-y-auto pr-2">
         <div>
           <h2 class="text-[15px] font-semibold tracking-[-0.01em] text-ink">Game location</h2>
           <p class="mt-1 text-[10px] leading-relaxed text-muted">Point the launcher to an existing installation, or choose a new location when installing.</p>
@@ -73,6 +73,32 @@
           <UiButton variant="ghost" block :disabled="gameDataLoading || gameLaunching || gameDownloadUpdateInstalling" @click="installGame">
             Choose location and install
           </UiButton>
+        </div>
+
+        <div class="mt-4 border-t border-white/[0.07] pt-3">
+          <h3 class="text-[11px] font-semibold text-white/80">Game config</h3>
+          <p class="mt-1 text-[9px] leading-relaxed text-muted">
+            {{ configFound
+              ? "The game's settings (user.ini). Changes apply the next time the game starts; the previous file is kept as user_backup.ini."
+              : "The game writes its settings file the first time it starts." }}
+          </p>
+          <template v-if="configEditing">
+            <textarea
+              v-model="configText"
+              class="mt-2.5 h-48 w-full resize-y rounded-lg border border-white/10 bg-black/30 p-2 font-mono text-[10px] leading-[1.45] text-white/85 focus-visible:outline-2 focus-visible:outline-accent"
+              spellcheck="false"
+              aria-label="Game config (user.ini)"
+            />
+            <div class="mt-2 grid grid-cols-2 gap-2">
+              <UiButton variant="secondary" :loading="configSaving" :disabled="configSaving" @click="saveConfig">Save</UiButton>
+              <UiButton variant="ghost" :disabled="configSaving" @click="configEditing = false">Cancel</UiButton>
+            </div>
+          </template>
+          <div v-else class="mt-2.5 grid grid-cols-3 gap-2">
+            <UiButton variant="secondary" :disabled="!configFound || gameLaunching" @click="editConfig">Edit</UiButton>
+            <UiButton variant="ghost" :disabled="!configFound" @click="openConfig">Open</UiButton>
+            <UiButton variant="ghost" :disabled="!configFound || gameLaunching" @click="resetConfig">Reset</UiButton>
+          </div>
         </div>
 
         <div class="mt-4 border-t border-white/[0.07] pt-3">
@@ -138,6 +164,7 @@
             v-if="gameInstalled"
             variant="secondary"
             :disabled="gameDataLoading || !gameInstalled || !configFound || gameDownloadUpdateInstalling || gameLaunching"
+            :title="configFound ? 'Open the game config' : 'The game writes its config the first time it starts'"
             @click="openConfig"
           >
             Game config
@@ -173,7 +200,17 @@
         />
       </div>
 
-      <p v-if="operationError" class="mt-3 rounded-lg border border-danger/20 bg-danger/[0.07] px-2.5 py-2 text-[10px] leading-[1.4] text-danger" role="alert">{{ operationError }}</p>
+      <div v-if="operationError" class="mt-3 rounded-lg border border-danger/20 bg-danger/[0.07] px-2.5 py-2 text-[10px] leading-[1.4] text-danger" role="alert">
+        <p>{{ operationError }}</p>
+        <button
+          v-if="failedInstall?.error === operationError && !gameDownloadUpdateInstalling"
+          class="mt-1.5 font-semibold tracking-[0.05em] uppercase underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          type="button"
+          @click="retryInstall"
+        >
+          Try again
+        </button>
+      </div>
 
       <dl class="mt-3.5 flex items-center border-t border-white/[0.07] pt-3 text-[9px] [@media(max-height:680px)]:mt-2.5">
         <div class="flex min-w-0 flex-1 items-center gap-2 border-r border-white/10 pr-3">
@@ -231,6 +268,11 @@ const configFound = ref(false);
 const operationError = ref("");
 const settingsError = ref("");
 const settingsOpen = ref(false);
+const configEditing = ref(false);
+const configSaving = ref(false);
+const configText = ref("");
+/// The install or update that last failed, for "Try again".
+const failedInstall = shallowRef<{ installPath: string | null; updateExisting: boolean; error: string } | null>(null);
 const lastGameLogAvailable = ref(false);
 const lastGameLogCopyState = ref<"idle" | "copied" | "failed">("idle");
 const gameDataLoading = ref(true);
@@ -408,6 +450,7 @@ async function registerDownloadListeners() {
       gameDownloadUpdateExtractingFilesRemaining.value = event.payload;
     }),
     await listen("install-complete", async () => {
+      failedInstall.value = null;
       gameDownloadUpdateInstalling.value = false;
       gameDownloadUpdateExtracting.value = false;
       gameDownloadUpdateProgress.value = 100;
@@ -489,6 +532,56 @@ async function openConfig() {
   }
 }
 
+async function editConfig() {
+  settingsError.value = "";
+  try {
+    const text = await invoke<string | null>("read_config");
+    if (text === null) {
+      configFound.value = false;
+      return;
+    }
+    configText.value = text;
+    configEditing.value = true;
+  } catch (error) {
+    settingsError.value = typeof error === "string" ? error : "The game config could not be read.";
+  }
+}
+
+async function saveConfig() {
+  settingsError.value = "";
+  configSaving.value = true;
+  try {
+    await invoke("save_config", { contents: configText.value });
+    configEditing.value = false;
+    await checkConfigExists();
+  } catch (error) {
+    settingsError.value = typeof error === "string" ? error : "The game config could not be saved.";
+  } finally {
+    configSaving.value = false;
+  }
+}
+
+async function resetConfig() {
+  settingsError.value = "";
+  const confirmed = await confirm(
+    "Reset the game's settings to their defaults? The current file is kept as user_backup.ini.",
+    { title: "Reset game config", okLabel: "Reset", cancelLabel: "Cancel" },
+  );
+  if (!confirmed) return;
+  try {
+    await invoke<boolean>("reset_config");
+    configEditing.value = false;
+    await checkConfigExists();
+  } catch (error) {
+    settingsError.value = typeof error === "string" ? error : "The game config could not be reset.";
+  }
+}
+
+async function retryInstall() {
+  const request = failedInstall.value;
+  if (request) await startInstall(request.installPath, request.updateExisting);
+}
+
 async function primaryAction() {
   if (gameInstalled.value) await launchGame();
   else await installGame();
@@ -501,7 +594,7 @@ async function installGame() {
   if (typeof selected !== "string") return;
 
   const confirmed = await confirm(
-    `Install Limit Theory Redux in ${selected}\\Limit Theory Redux?`,
+    `Install Limit Theory Redux in ${selected}${selected.includes("\\") ? "\\" : "/"}Limit Theory Redux?`,
     { title: "Confirm installation", okLabel: "Install", cancelLabel: "Cancel" },
   );
   if (!confirmed) return;
@@ -554,6 +647,7 @@ async function installGameUpdate() {
 
 async function startInstall(installPath: string | null, updateExisting: boolean) {
   operationError.value = "";
+  failedInstall.value = null;
   gameDownloadUpdateProgress.value = 0;
   gameDownloadUpdateInstalling.value = true;
   gameDownloadUpdateExtracting.value = false;
@@ -562,9 +656,11 @@ async function startInstall(installPath: string | null, updateExisting: boolean)
     await invoke("download_game", { installPath, releaseTag: release.tag_name, updateExisting });
   } catch (error) {
     gameDownloadUpdateInstalling.value = false;
+    gameDownloadUpdateExtracting.value = false;
     operationError.value = error instanceof Error
       ? error.message
       : typeof error === "string" ? error : "Installation failed.";
+    failedInstall.value = { installPath, updateExisting, error: operationError.value };
     console.error("Unable to install game", error);
   }
 }

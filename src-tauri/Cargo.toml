@@ -1,6 +1,6 @@
 [package]
 name = "ltheory_redux_launcher"
-version = "0.7.0"
+version = "0.7.1"
 description = ""
 authors = ["IllustrisJack"]
 repository = "https://github.com/Limit-Theory-Redux/ltheory-launcher"
@@ -26,7 +26,8 @@ directories = "6"
 reqwest = { version = "0.13", features = ["stream"] }
 futures-util = "0.3"
 zip = "9"
-tokio = "1"
+tokio = { version = "1", features = ["time"] }
+fs4 = "1"
 tempfile = "3"
 minisign-verify = "0.3"
 tauri-plugin-clipboard-manager = "2"

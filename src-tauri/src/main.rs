@@ -35,6 +35,7 @@ use winreg::enums::*;
 #[cfg(windows)]
 use winreg::RegKey;
 
+mod config;
 mod speed_calc;
 
 const GAME_RELEASE_DOWNLOAD_BASE: &str =
@@ -419,6 +420,34 @@ fn get_available_states_internal(install_path: &str) -> Vec<String> {
 async fn check_config_exists() -> Result<bool, String> {
     let config_path = get_config_path()?;
     Ok(config_path.exists())
+}
+
+/// The game config's text, `None` when the game has not written one yet.
+#[tauri::command]
+async fn read_config(window: WebviewWindow) -> Result<Option<String>, String> {
+    if window.label() != "main" {
+        return Err("The game config can only be read from the main launcher window".to_string());
+    }
+    config::read(&get_config_path()?)
+}
+
+#[tauri::command]
+async fn save_config(window: WebviewWindow, contents: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err(
+            "The game config can only be changed from the main launcher window".to_string(),
+        );
+    }
+    config::write(&get_config_path()?, &contents)
+}
+
+/// Moves the game config aside, so the game starts from its defaults.
+#[tauri::command]
+async fn reset_config(window: WebviewWindow) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("The game config can only be reset from the main launcher window".to_string());
+    }
+    config::reset(&get_config_path()?)
 }
 
 #[tauri::command]
@@ -992,9 +1021,7 @@ async fn download_game(
     let dl_file_path = temp_file.into_temp_path();
     let signature = download_game_signature(&client, &signature_url).await?;
 
-    let response = client
-        .get(download_url)
-        .send()
+    let response = send_with_retry(&client, &download_url)
         .await
         .map_err(|error| format!("Game download failed: {error}"))?
         .error_for_status()
@@ -1008,6 +1035,7 @@ async fn download_game(
             "Refusing unexpected download size: {total_size} bytes"
         ));
     }
+    ensure_free_space(&std::env::temp_dir(), total_size, "to download the game")?;
 
     let mut file = File::create(&dl_file_path)
         .await
@@ -1083,6 +1111,13 @@ async fn download_game(
         .emit("download-extracting", ())
         .map_err(|error| error.to_string())?;
 
+    // The previous installation stays until the new one is in place: room for all of it.
+    ensure_free_space(
+        &canonical_install_path,
+        archive_extracted_size(&dl_file_path)?.saturating_add(64 * 1024 * 1024),
+        "to install the game",
+    )?;
+    recover_interrupted_install(&installation_path);
     let staging_dir = tempfile::Builder::new()
         .prefix(".ltr-installing-")
         .tempdir_in(&canonical_install_path)
@@ -1113,10 +1148,93 @@ async fn download_game(
     Ok(())
 }
 
+/// Requests `url`, trying twice more after a failure to connect or a timeout (not after an answer
+/// with an error status), a few seconds apart.
+async fn send_with_retry(client: &Client, url: &str) -> reqwest::Result<reqwest::Response> {
+    let mut retries = 0;
+    loop {
+        match client.get(url).send().await {
+            Err(error) if (error.is_connect() || error.is_timeout()) && retries < 2 => {
+                retries += 1;
+                tokio::time::sleep(Duration::from_secs(2 * retries)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Fails when the folder at `path` has less than `needed` bytes free.
+fn ensure_free_space(path: &Path, needed: u64, purpose: &str) -> Result<(), String> {
+    let available = fs4::available_space(path).map_err(|error| {
+        format!(
+            "Could not check the free space in {}: {error}",
+            display_path(path)
+        )
+    })?;
+    if available < needed {
+        const MB: u64 = 1024 * 1024;
+        return Err(format!(
+            "Not enough disk space {purpose}: {} MB needed, {} MB free in {}",
+            (needed + MB - 1) / MB,
+            available / MB,
+            display_path(path)
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes the archive at `zip_path` expands to, read from its directory without extracting it.
+fn archive_extracted_size(zip_path: &Path) -> Result<u64, String> {
+    let file = std::fs::File::open(zip_path)
+        .map_err(|error| format!("Could not open downloaded archive: {error}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("Downloaded file is not a valid ZIP archive: {error}"))?;
+    let mut total = 0_u64;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|error| format!("Could not read archive entry {index}: {error}"))?;
+        total = total.saturating_add(entry.size());
+    }
+    Ok(total)
+}
+
+/// Finishes what an interrupted install left next to `installation_path`: staging folders are
+/// removed; a backup of the previous installation is put back when the installation is missing,
+/// and removed once the installation is complete. Best effort: anything it cannot do is left for
+/// the next start.
+fn recover_interrupted_install(installation_path: &Path) {
+    let (Some(parent), Some(name)) = (installation_path.parent(), installation_path.file_name())
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut backups = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with(".ltr-installing-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        } else if file_name.starts_with(".ltr-backup-") {
+            backups.push(entry.path());
+        }
+    }
+    // Newest first: the names end in the time they were made.
+    backups.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    for backup in backups {
+        if !installation_path.exists() && game_binary(&backup).is_file() {
+            if std::fs::rename(&backup, installation_path).is_ok() {
+                eprintln!("Restored the game installation {name:?} from an interrupted update");
+            }
+        } else if game_binary(installation_path).is_file() {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+    }
+}
+
 async fn download_game_signature(client: &Client, signature_url: &str) -> Result<String, String> {
-    let response = client
-        .get(signature_url)
-        .send()
+    let response = send_with_retry(client, signature_url)
         .await
         .map_err(|error| format!("Game signature download failed: {error}"))?
         .error_for_status()
@@ -1300,9 +1418,13 @@ fn replace_installation(staging_path: &Path, installation_path: &Path) -> Result
     }
 
     if had_existing_installation {
-        std::fs::remove_dir_all(&backup_path).map_err(|error| {
-            format!("Installed successfully, but could not remove backup: {error}")
-        })?;
+        if let Err(error) = std::fs::remove_dir_all(&backup_path) {
+            // The new installation is in place; the next start removes what is left.
+            eprintln!(
+                "Could not remove the previous installation at {}: {error}",
+                backup_path.display()
+            );
+        }
     }
 
     Ok(())
@@ -1312,6 +1434,11 @@ fn main() {
     tauri::Builder::default()
         .manage(LaunchCoordinator::default())
         .setup(|app| {
+            if let Ok(path) = get_installation_path_internal() {
+                tauri::async_runtime::spawn_blocking(move || {
+                    recover_interrupted_install(Path::new(&path));
+                });
+            }
             let open_launcher =
                 MenuItem::with_id(app, "open-launcher", "Open Launcher", true, None::<&str>)?;
             let quit_launcher =
@@ -1380,6 +1507,9 @@ fn main() {
             get_game_info,
             check_config_exists,
             open_config,
+            read_config,
+            save_config,
+            reset_config,
             prepare_game_launch,
             show_game_startup,
             launch_game,
@@ -1566,6 +1696,42 @@ mod signature_tests {
             get_game_version_internal(&install_path).expect("game version is readable");
             assert!(get_available_states_internal(&install_path).contains(&"LTheoryRedux".into()));
         });
+    }
+
+    fn fake_installation(path: &Path) {
+        let binary = game_binary(path);
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(binary, b"game").unwrap();
+    }
+
+    #[test]
+    fn recovers_what_an_interrupted_update_left() {
+        let parent = tempfile::tempdir().unwrap();
+        let installation = parent.path().join("Limit Theory Redux");
+        let backup = parent.path().join(".ltr-backup-1700000000000");
+        let staging = parent.path().join(".ltr-installing-abc");
+        fake_installation(&backup);
+        std::fs::create_dir_all(&staging).unwrap();
+
+        // The update stopped after moving the old installation aside: it is put back.
+        recover_interrupted_install(&installation);
+        assert!(game_binary(&installation).is_file());
+        assert!(!backup.exists() && !staging.exists());
+
+        // The update finished but could not remove the old copy: it is removed now.
+        fake_installation(&backup);
+        recover_interrupted_install(&installation);
+        assert!(game_binary(&installation).is_file());
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn archive_size_is_read_without_extracting() {
+        let archive = test_archive(&[
+            ("bin/ltr", 0o755, &[0_u8; 1000], None),
+            ("res/data.txt", 0o644, b"data", None),
+        ]);
+        assert_eq!(archive_extracted_size(archive.path()).unwrap(), 1004);
     }
 
     #[test]
