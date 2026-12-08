@@ -52,10 +52,13 @@ const GAME_SIGNATURE_NAME: &str = "ltheory-linux.zip.minisig";
 const GAME_ARCHIVE_NAME: &str = "ltheory-macos.zip";
 #[cfg(target_os = "macos")]
 const GAME_SIGNATURE_NAME: &str = "ltheory-macos.zip.minisig";
+/// The game's executable, relative to the installation folder.
 #[cfg(windows)]
-const GAME_BINARY_NAME: &str = "ltr.exe";
-#[cfg(not(windows))]
-const GAME_BINARY_NAME: &str = "ltr";
+const GAME_BINARY_PATH: &str = "bin/ltr.exe";
+#[cfg(target_os = "linux")]
+const GAME_BINARY_PATH: &str = "bin/ltr";
+#[cfg(target_os = "macos")]
+const GAME_BINARY_PATH: &str = "Limit Theory Redux.app/Contents/MacOS/ltr";
 const GAME_SIGNING_PUBLIC_KEY: &str = include_str!("../keys/game-release.pub");
 const LAUNCHER_TRAY_ID: &str = "launcher-tray";
 const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -65,7 +68,18 @@ const MAX_ARCHIVE_ENTRIES: usize = 200_000;
 
 /// The game's executable in an installation folder.
 fn game_binary(install_path: &Path) -> PathBuf {
-    install_path.join("bin").join(GAME_BINARY_NAME)
+    install_path.join(GAME_BINARY_PATH)
+}
+
+/// The folder the game runs in, holding its `script` and `res`: the folder above its executable's
+/// (the installation itself, or the app bundle's `Contents` on macOS), which is where the game
+/// looks for its scripts when they are not in its working directory.
+fn game_root(install_path: &Path) -> PathBuf {
+    let binary = game_binary(install_path);
+    binary
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| install_path.to_path_buf(), Path::to_path_buf)
 }
 
 fn game_asset_url(release_tag: &str, asset_name: &str) -> Result<String, String> {
@@ -244,7 +258,7 @@ async fn set_game_installation_path(
     }
     if !game_binary(&canonical_path).is_file() {
         return Err(format!(
-            "This folder is not a Limit Theory Redux installation (bin/{GAME_BINARY_NAME} is missing)"
+            "This folder is not a Limit Theory Redux installation ({GAME_BINARY_PATH} is missing)"
         ));
     }
 
@@ -349,7 +363,7 @@ async fn get_game_info() -> Result<GameInfo, String> {
 }
 
 fn get_game_version_internal(install_path: &str) -> Result<String, String> {
-    let version_path = Path::new(install_path)
+    let version_path = game_root(Path::new(install_path))
         .join("script")
         .join("Config")
         .join("Version.lua");
@@ -373,7 +387,7 @@ fn get_game_version_internal(install_path: &str) -> Result<String, String> {
 fn get_available_states_internal(install_path: &str) -> Vec<String> {
     let mut states = vec!["LTheoryRedux".to_string()];
 
-    let states_path = Path::new(install_path)
+    let states_path = game_root(Path::new(install_path))
         .join("script")
         .join("States")
         .join("App");
@@ -564,7 +578,7 @@ fn launch_game(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
         return Err("Game executable was not found".to_string());
     }
 
-    let ready_marker_path = Path::new(&dir)
+    let ready_marker_path = game_root(Path::new(&dir))
         .join("script")
         .join("States")
         .join("App")
@@ -577,7 +591,7 @@ fn launch_game(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     let mut command = Command::new(&binary_path);
     command
         .arg(&state)
-        .current_dir(&dir)
+        .current_dir(game_root(Path::new(&dir)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -1072,12 +1086,16 @@ async fn download_game(
         .prefix(".ltr-installing-")
         .tempdir_in(&canonical_install_path)
         .map_err(|error| format!("Could not create an installation staging directory: {error}"))?;
-    extract_zip(&dl_file_path, staging_dir.path(), &main_window)?;
+    extract_zip(&dl_file_path, staging_dir.path(), |remaining| {
+        main_window
+            .emit("extracting-files", remaining)
+            .map_err(|error| error.to_string())
+    })?;
 
     let staged_binary = game_binary(staging_dir.path());
     if !staged_binary.is_file() {
         return Err(format!(
-            "Downloaded archive does not contain bin/{GAME_BINARY_NAME}"
+            "Downloaded archive does not contain {GAME_BINARY_PATH}"
         ));
     }
     make_executable(&staged_binary)?;
@@ -1149,10 +1167,12 @@ fn verify_game_archive(archive_path: &Path, signature_text: &str) -> Result<(), 
         .map_err(|error| format!("Game archive signature verification failed: {error}"))
 }
 
+/// Extracts `zip_path` into `destination`, calling `on_entry` with the number of entries left
+/// after each one.
 fn extract_zip(
     zip_path: &Path,
     destination: &Path,
-    main_window: &WebviewWindow,
+    mut on_entry: impl FnMut(usize) -> Result<(), String>,
 ) -> Result<(), String> {
     let file = std::fs::File::open(zip_path)
         .map_err(|error| format!("Could not open downloaded archive: {error}"))?;
@@ -1232,9 +1252,7 @@ fn extract_zip(
             let _ = mode;
         }
 
-        main_window
-            .emit("extracting-files", archive_len - index - 1)
-            .map_err(|error| error.to_string())?;
+        on_entry(archive_len - index - 1)?;
     }
 
     Ok(())
@@ -1415,6 +1433,138 @@ mod signature_tests {
         );
         assert!(game_asset_url("../../latest", GAME_ARCHIVE_NAME).is_err());
         assert!(game_asset_url("https://example.com", GAME_ARCHIVE_NAME).is_err());
+    }
+
+    /// A zip at a temporary path holding `entries`: (name, unix mode, contents, symlink target).
+    fn test_archive(entries: &[(&str, u32, &[u8], Option<&str>)]) -> tempfile::NamedTempFile {
+        use zip::write::SimpleFileOptions;
+        let file = tempfile::NamedTempFile::new().expect("create test zip");
+        let mut writer = zip::ZipWriter::new(file.reopen().expect("reopen test zip"));
+        for (name, mode, contents, link) in entries {
+            let options = SimpleFileOptions::default().unix_permissions(*mode);
+            match link {
+                Some(target) => writer
+                    .add_symlink(*name, *target, options)
+                    .expect("add link"),
+                None => {
+                    writer.start_file(*name, options).expect("start entry");
+                    std::io::Write::write_all(&mut writer, contents).expect("write entry");
+                }
+            }
+        }
+        writer.finish().expect("finish test zip");
+        file
+    }
+
+    #[test]
+    fn extracts_entries_and_reports_progress() {
+        let archive = test_archive(&[
+            ("bin/ltr", 0o755, b"game", None),
+            ("res/data.txt", 0o644, b"data", None),
+        ]);
+        let destination = tempfile::tempdir().expect("create destination");
+        let mut progress = Vec::new();
+        extract_zip(archive.path(), destination.path(), |left| {
+            progress.push(left);
+            Ok(())
+        })
+        .expect("extract test zip");
+        assert_eq!(progress, [1, 0]);
+        assert_eq!(
+            std::fs::read(destination.path().join("bin/ltr")).unwrap(),
+            b"game"
+        );
+        assert_eq!(
+            std::fs::read(destination.path().join("res/data.txt")).unwrap(),
+            b"data"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn keeps_execute_bits_but_drops_unsafe_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let archive = test_archive(&[
+            ("bin/ltr", 0o4777, b"game", None),
+            ("res/data.txt", 0o666, b"data", None),
+        ]);
+        let destination = tempfile::tempdir().expect("create destination");
+        extract_zip(archive.path(), destination.path(), |_| Ok(())).expect("extract test zip");
+        let mode = |path: &str| {
+            std::fs::metadata(destination.path().join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("bin/ltr"), 0o755);
+        assert_eq!(mode("res/data.txt"), 0o644);
+    }
+
+    #[test]
+    fn refuses_symbolic_links_and_escaping_paths() {
+        let destination = tempfile::tempdir().expect("create destination");
+        let link = test_archive(&[("bin/ltr", 0o777, b"", Some("/usr/bin/true"))]);
+        assert!(extract_zip(link.path(), destination.path(), |_| Ok(())).is_err());
+        let escaping = test_archive(&[("../outside.txt", 0o644, b"x", None)]);
+        assert!(extract_zip(escaping.path(), destination.path(), |_| Ok(())).is_err());
+        assert!(!destination
+            .path()
+            .parent()
+            .unwrap()
+            .join("outside.txt")
+            .exists());
+    }
+
+    /// Downloads this platform's game build from the `latest` release, checks its signature with
+    /// the launcher's key and installs it the way the launcher does. Needs the network and a few
+    /// hundred MB: `cargo test -- --ignored installs_the_published_release`.
+    #[test]
+    #[ignore]
+    fn installs_the_published_release() {
+        tauri::async_runtime::block_on(async {
+            let client = Client::builder()
+                .https_only(true)
+                .redirect(Policy::limited(5))
+                .build()
+                .unwrap();
+            let signature = download_game_signature(
+                &client,
+                &game_asset_url("latest", GAME_SIGNATURE_NAME).unwrap(),
+            )
+            .await
+            .expect("download signature");
+            let bytes = client
+                .get(game_asset_url("latest", GAME_ARCHIVE_NAME).unwrap())
+                .send()
+                .await
+                .and_then(|response| response.error_for_status())
+                .expect("download archive")
+                .bytes()
+                .await
+                .expect("read archive");
+            let archive = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(archive.path(), &bytes).unwrap();
+            verify_game_archive(archive.path(), &signature).expect("signature verifies");
+
+            let destination = tempfile::tempdir().unwrap();
+            extract_zip(archive.path(), destination.path(), |_| Ok(())).expect("extract");
+            let binary = game_binary(destination.path());
+            assert!(binary.is_file(), "{} is missing", binary.display());
+            make_executable(&binary).expect("make executable");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&binary).unwrap().permissions().mode();
+                assert_eq!(mode & 0o111, 0o111, "{GAME_BINARY_PATH} is not executable");
+            }
+            let install_path = destination.path().to_string_lossy();
+            assert!(game_root(destination.path())
+                .join("script/Main.lua")
+                .is_file());
+            get_game_version_internal(&install_path).expect("game version is readable");
+            assert!(get_available_states_internal(&install_path).contains(&"LTheoryRedux".into()));
+        });
     }
 
     #[test]
