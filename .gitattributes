@@ -1,1 +1,3 @@
 src-tauri/installer/* linguist-vendored
+# Signed test fixtures must stay byte-exact on every platform (no CRLF conversion).
+src-tauri/tests/fixtures/** -text
