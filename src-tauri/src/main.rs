@@ -36,6 +36,7 @@ use winreg::enums::*;
 use winreg::RegKey;
 
 mod config;
+mod release_signature;
 mod speed_calc;
 
 const GAME_RELEASE_DOWNLOAD_BASE: &str =
@@ -45,14 +46,20 @@ const GAME_RELEASE_DOWNLOAD_BASE: &str =
 const GAME_ARCHIVE_NAME: &str = "ltheory-windows.zip";
 #[cfg(target_os = "windows")]
 const GAME_SIGNATURE_NAME: &str = "ltheory-windows.zip.minisig";
+#[cfg(target_os = "windows")]
+const GAME_PQ_SIGNATURE_NAME: &str = "ltheory-windows.zip.mldsa";
 #[cfg(target_os = "linux")]
 const GAME_ARCHIVE_NAME: &str = "ltheory-linux.zip";
 #[cfg(target_os = "linux")]
 const GAME_SIGNATURE_NAME: &str = "ltheory-linux.zip.minisig";
+#[cfg(target_os = "linux")]
+const GAME_PQ_SIGNATURE_NAME: &str = "ltheory-linux.zip.mldsa";
 #[cfg(target_os = "macos")]
 const GAME_ARCHIVE_NAME: &str = "ltheory-macos.zip";
 #[cfg(target_os = "macos")]
 const GAME_SIGNATURE_NAME: &str = "ltheory-macos.zip.minisig";
+#[cfg(target_os = "macos")]
+const GAME_PQ_SIGNATURE_NAME: &str = "ltheory-macos.zip.mldsa";
 /// The game's executable, relative to the installation folder.
 #[cfg(windows)]
 const GAME_BINARY_PATH: &str = "bin/ltr.exe";
@@ -61,6 +68,8 @@ const GAME_BINARY_PATH: &str = "bin/ltr";
 #[cfg(target_os = "macos")]
 const GAME_BINARY_PATH: &str = "Limit Theory Redux.app/Contents/MacOS/ltr";
 const GAME_SIGNING_PUBLIC_KEY: &str = include_str!("../keys/game-release.pub");
+/// The post-quantum (ML-DSA-65) half of the game release signature, from the game's `release-signer`.
+const GAME_PQ_SIGNING_PUBLIC_KEY: &str = include_str!("../keys/game-release.mldsa.pub");
 const LAUNCHER_TRAY_ID: &str = "launcher-tray";
 const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
@@ -1003,6 +1012,7 @@ async fn download_game(
 
     let download_url = game_asset_url(release_tag, GAME_ARCHIVE_NAME)?;
     let signature_url = game_asset_url(release_tag, GAME_SIGNATURE_NAME)?;
+    let pq_signature_url = game_asset_url(release_tag, GAME_PQ_SIGNATURE_NAME)?;
 
     let client = Client::builder()
         .https_only(true)
@@ -1020,6 +1030,10 @@ async fn download_game(
         .map_err(|error| format!("Could not create a temporary download: {error}"))?;
     let dl_file_path = temp_file.into_temp_path();
     let signature = download_game_signature(&client, &signature_url).await?;
+    // Releases carry both signatures; one without the post-quantum one is not installed.
+    let pq_signature = download_game_signature(&client, &pq_signature_url)
+        .await
+        .map_err(|error| format!("Post-quantum signature: {error}"))?;
 
     let response = send_with_retry(&client, &download_url)
         .await
@@ -1105,7 +1119,7 @@ async fn download_game(
         .map_err(|error| format!("Could not flush downloaded file: {error}"))?;
     drop(file);
 
-    verify_game_archive(&dl_file_path, &signature)?;
+    verify_game_archive(&dl_file_path, &signature, &pq_signature)?;
 
     main_window
         .emit("download-extracting", ())
@@ -1259,7 +1273,18 @@ async fn download_game_signature(client: &Client, signature_url: &str) -> Result
         .map_err(|_| "The game signature is not valid UTF-8".to_string())
 }
 
-fn verify_game_archive(archive_path: &Path, signature_text: &str) -> Result<(), String> {
+/// Checks both signatures of a downloaded game archive: minisign (Ed25519) and ML-DSA-65.
+fn verify_game_archive(
+    archive_path: &Path,
+    signature_text: &str,
+    pq_signature_text: &str,
+) -> Result<(), String> {
+    verify_minisign(archive_path, signature_text)?;
+    let pq_key = release_signature::decode_public_key(GAME_PQ_SIGNING_PUBLIC_KEY)?;
+    release_signature::verify(&pq_key, archive_path, GAME_ARCHIVE_NAME, pq_signature_text)
+}
+
+fn verify_minisign(archive_path: &Path, signature_text: &str) -> Result<(), String> {
     let public_key = PublicKey::decode(GAME_SIGNING_PUBLIC_KEY)
         .map_err(|error| format!("Embedded game signing key is invalid: {error}"))?;
     let signature = Signature::decode(signature_text)
@@ -1547,13 +1572,18 @@ mod signature_tests {
             .expect("write authentic test archive");
         std::io::Write::flush(&mut archive).expect("flush authentic test archive");
 
-        verify_game_archive(archive.path(), VALID_SIGNATURE)
-            .expect("authentic archive should verify");
+        verify_minisign(archive.path(), VALID_SIGNATURE).expect("authentic archive should verify");
 
         std::io::Write::write_all(&mut archive, b"tampered").expect("tamper with test archive");
         std::io::Write::flush(&mut archive).expect("flush tampered test archive");
 
-        assert!(verify_game_archive(archive.path(), VALID_SIGNATURE).is_err());
+        assert!(verify_minisign(archive.path(), VALID_SIGNATURE).is_err());
+    }
+
+    #[test]
+    fn pinned_post_quantum_key_is_valid() {
+        release_signature::decode_public_key(GAME_PQ_SIGNING_PUBLIC_KEY)
+            .expect("the pinned ML-DSA key decodes");
     }
 
     #[test]
@@ -1665,6 +1695,12 @@ mod signature_tests {
             )
             .await
             .expect("download signature");
+            let pq_signature = download_game_signature(
+                &client,
+                &game_asset_url("latest", GAME_PQ_SIGNATURE_NAME).unwrap(),
+            )
+            .await
+            .expect("download post-quantum signature");
             let bytes = client
                 .get(game_asset_url("latest", GAME_ARCHIVE_NAME).unwrap())
                 .send()
@@ -1676,7 +1712,8 @@ mod signature_tests {
                 .expect("read archive");
             let archive = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(archive.path(), &bytes).unwrap();
-            verify_game_archive(archive.path(), &signature).expect("signature verifies");
+            verify_game_archive(archive.path(), &signature, &pq_signature)
+                .expect("both signatures verify");
 
             let destination = tempfile::tempdir().unwrap();
             extract_zip(archive.path(), destination.path(), |_| Ok(())).expect("extract");
