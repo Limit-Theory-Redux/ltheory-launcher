@@ -41,3 +41,6 @@ jobs:
       - name: Test native launcher
         working-directory: src-tauri
         run: cargo test --locked
+      - name: Install the published game build
+        working-directory: src-tauri
+        run: cargo test --locked -- --ignored installs_the_published_release
