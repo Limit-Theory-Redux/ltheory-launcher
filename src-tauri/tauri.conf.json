@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LTheoryReduxLauncher",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "identifier": "LTheoryReduxLauncher",
   "build": {
     "beforeBuildCommand": "bun run generate",
@@ -37,17 +37,37 @@
   },
   "bundle": {
     "active": true,
-    "category": "Utility",
+    "category": "Game",
     "copyright": "IllustrisJack",
     "createUpdaterArtifacts": "v1Compatible",
     "icon": [
-      "assets/LTR_Icon.ico"
+      "assets/LTR_Icon.ico",
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns"
     ],
     "longDescription": "",
-    "shortDescription": "",
+    "shortDescription": "Installs, updates and starts Limit Theory Redux",
     "targets": [
-      "nsis"
+      "nsis",
+      "appimage",
+      "deb",
+      "rpm",
+      "app",
+      "dmg"
     ],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-"
+    },
     "windows": {
       "allowDowngrades": true,
       "certificateThumbprint": null,
