@@ -435,12 +435,13 @@ async fn open_config(app: AppHandle, window: WebviewWindow) -> Result<(), String
     Ok(())
 }
 
-/// The game's settings file, in the folder its engine keeps its data in (`Directory.GetPrefPath`,
-/// the same `ProjectDirs`): `%APPDATA%\LTheoryRedux\LTheoryRedux\data` on Windows,
-/// `~/.local/share/ltheoryredux` on Linux, `~/Library/Application Support/LTheoryRedux.LTheoryRedux`
-/// on macOS.
+/// The game's settings file, in the folder its engine keeps its data in (`Directory.GetPrefPath`
+/// with the game's `Config.org` and `Config.app`, the same `ProjectDirs`):
+/// `%APPDATA%\LimitTheoryRedux\LimitTheoryRedux\data` on Windows,
+/// `~/.local/share/limittheoryredux` on Linux and
+/// `~/Library/Application Support/LimitTheoryRedux.LimitTheoryRedux` on macOS.
 fn get_config_path() -> Result<std::path::PathBuf, String> {
-    let dirs = directories::ProjectDirs::from("", "LTheoryRedux", "LTheoryRedux")
+    let dirs = directories::ProjectDirs::from("", "LimitTheoryRedux", "LimitTheoryRedux")
         .ok_or_else(|| "Could not find the game's data folder".to_string())?;
     Ok(dirs.data_dir().join("user.ini"))
 }
