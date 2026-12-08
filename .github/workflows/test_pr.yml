@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest]
+        platform: [windows-latest, ubuntu-22.04, macos-latest]
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -38,3 +38,6 @@ jobs:
       - name: Compile-check native launcher
         working-directory: src-tauri
         run: cargo check --locked
+      - name: Test native launcher
+        working-directory: src-tauri
+        run: cargo test --locked
