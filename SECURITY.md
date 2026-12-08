@@ -22,6 +22,6 @@ We will acknowledge receipt, investigate, coordinate a fix and publish an adviso
 
 ## Release security
 
-Official launcher updates must be signed with the Tauri updater key. Pull-request builds must never receive release-signing credentials or publish release artifacts. Game archives must be cryptographically verified before installation.
+Official launcher updates must be signed with the Tauri updater key. Pull-request builds must never receive release-signing credentials or publish release artifacts. Game archives must be cryptographically verified before installation: the launcher requires both the archive's minisign (Ed25519) signature and its post-quantum ML-DSA-65 (FIPS 204) signature, made by the game's release workflow, against keys pinned in `src-tauri/keys/`. A release missing either signature is not installed.
 
 Operational requirements for maintainers are documented in [docs/RELEASE_SECURITY.md](./docs/RELEASE_SECURITY.md).
