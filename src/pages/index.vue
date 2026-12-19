@@ -105,7 +105,7 @@
           <div class="flex items-start justify-between gap-3">
             <div>
               <h3 class="text-[11px] font-semibold text-white/80">Game diagnostics</h3>
-              <p class="mt-1 text-[9px] leading-relaxed text-muted">Copy all output from the most recent game session, including startup and crash details.</p>
+              <p class="mt-1 text-[9px] leading-relaxed text-muted">Copy all output from the most recent game session, including startup and crash details, or save it with the game's settings to a folder to zip and send.</p>
             </div>
           </div>
           <UiButton
@@ -116,6 +116,15 @@
             @click="copyLastGameLog"
           >
             {{ lastGameLogCopyLabel }}
+          </UiButton>
+          <UiButton
+            class="mt-2"
+            variant="ghost"
+            block
+            :disabled="!lastGameLogAvailable || gameLaunching"
+            @click="saveCrashReport"
+          >
+            {{ crashReportLabel }}
           </UiButton>
         </div>
 
@@ -275,11 +284,19 @@ const configText = ref("");
 const failedInstall = shallowRef<{ installPath: string | null; updateExisting: boolean; error: string } | null>(null);
 const lastGameLogAvailable = ref(false);
 const lastGameLogCopyState = ref<"idle" | "copied" | "failed">("idle");
+const crashReportState = ref<"idle" | "saved" | "failed">("idle");
 const gameDataLoading = ref(true);
 const latestRelease = shallowRef<ReleaseInfo | null>(null);
 const unlisteners: UnlistenFn[] = [];
 const runningInTauri = isTauri();
 let lastGameLogCopyResetTimer: ReturnType<typeof setTimeout> | undefined;
+let crashReportResetTimer: ReturnType<typeof setTimeout> | undefined;
+
+const crashReportLabel = computed(() => {
+  if (crashReportState.value === "saved") return "Crash report folder opened";
+  if (crashReportState.value === "failed") return "Could not save crash report";
+  return "Save crash report to a folder";
+});
 
 const lastGameLogCopyLabel = computed(() => {
   if (lastGameLogCopyState.value === "copied") return "Copied game log";
@@ -405,6 +422,7 @@ function applyPreviewState(state: string) {
 onUnmounted(() => {
   for (const unlisten of unlisteners) unlisten();
   if (lastGameLogCopyResetTimer) clearTimeout(lastGameLogCopyResetTimer);
+  if (crashReportResetTimer) clearTimeout(crashReportResetTimer);
 });
 
 async function refreshLastGameLogAvailability() {
@@ -432,6 +450,23 @@ async function copyLastGameLog() {
   if (lastGameLogCopyResetTimer) clearTimeout(lastGameLogCopyResetTimer);
   lastGameLogCopyResetTimer = setTimeout(() => {
     lastGameLogCopyState.value = "idle";
+  }, 2200);
+}
+
+async function saveCrashReport() {
+  settingsError.value = "";
+  try {
+    await invoke<string>("save_crash_report");
+    crashReportState.value = "saved";
+  } catch (error) {
+    crashReportState.value = "failed";
+    settingsError.value = typeof error === "string" ? error : "The crash report could not be saved.";
+    console.error("Unable to save the crash report", error);
+  }
+
+  if (crashReportResetTimer) clearTimeout(crashReportResetTimer);
+  crashReportResetTimer = setTimeout(() => {
+    crashReportState.value = "idle";
   }, 2200);
 }
 
