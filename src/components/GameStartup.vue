@@ -41,8 +41,9 @@
         <div class="px-5 pb-5">
           <UiProgress v-if="!error" :value="0" indeterminate label="Game startup in progress" />
           <p class="mt-3 text-[10px]" :class="error ? 'text-danger' : 'text-white/35'">{{ error || "Do not close the launcher while the game is initializing." }}</p>
-          <div v-if="error" class="mt-4 grid grid-cols-2 gap-2">
+          <div v-if="error" class="mt-4 grid gap-2" :class="canSaveReport ? 'grid-cols-3' : 'grid-cols-2'">
             <UiButton variant="secondary" @click="copyErrorLog">{{ copyLabel }}</UiButton>
+            <UiButton v-if="canSaveReport" variant="secondary" @click="saveReport">{{ saveLabel }}</UiButton>
             <UiButton variant="secondary" @click="emit('dismiss')">Return to launcher</UiButton>
           </div>
         </div>
@@ -75,8 +76,9 @@
             <span class="mr-2 text-accent/55">›</span>{{ line }}
           </li>
         </ol>
-        <div v-if="error" class="mt-3 grid grid-cols-2 gap-2">
+        <div v-if="error" class="mt-3 grid gap-2" :class="canSaveReport ? 'grid-cols-3' : 'grid-cols-2'">
           <UiButton variant="secondary" @click="copyErrorLog">{{ copyLabel }}</UiButton>
+          <UiButton v-if="canSaveReport" variant="secondary" @click="saveReport">{{ saveLabel }}</UiButton>
           <UiButton variant="secondary" @click="emit('dismiss')">Return to launcher</UiButton>
         </div>
       </div>
@@ -118,6 +120,31 @@ const copyLabel = computed(() => {
 });
 let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
 
+// The crash report folder (the log, the game's settings, the system) needs the launcher's backend.
+const canSaveReport = isTauri();
+const saveState = ref<"idle" | "saved" | "failed">("idle");
+const saveLabel = computed(() => {
+  if (saveState.value === "saved") return "Report folder opened";
+  if (saveState.value === "failed") return "Could not save report";
+  return "Save crash report";
+});
+let saveResetTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function saveReport() {
+  try {
+    await invoke<string>("save_crash_report");
+    saveState.value = "saved";
+  } catch (error) {
+    console.error("Unable to save the crash report", error);
+    saveState.value = "failed";
+  }
+
+  if (saveResetTimer) clearTimeout(saveResetTimer);
+  saveResetTimer = setTimeout(() => {
+    saveState.value = "idle";
+  }, 2200);
+}
+
 async function copyErrorLog() {
   const fallbackLog = [
     "Limit Theory Redux startup failure",
@@ -146,5 +173,6 @@ async function copyErrorLog() {
 
 onBeforeUnmount(() => {
   if (copyResetTimer) clearTimeout(copyResetTimer);
+  if (saveResetTimer) clearTimeout(saveResetTimer);
 });
 </script>

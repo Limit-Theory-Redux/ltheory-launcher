@@ -179,6 +179,11 @@ fn finish_game_launch_log(app: &AppHandle, exit_code: Option<i32>, failure: Opti
 
 #[tauri::command]
 fn get_last_game_launch_log(app: AppHandle) -> Result<String, String> {
+    last_game_launch_log_text(&app)
+}
+
+/// The last game session's log as text: its state, status, exit and everything it printed.
+fn last_game_launch_log_text(app: &AppHandle) -> Result<String, String> {
     let coordinator = app.state::<LaunchCoordinator>();
     let log = coordinator
         .last_log
@@ -216,6 +221,85 @@ fn get_last_game_launch_log(app: AppHandle) -> Result<String, String> {
         }));
     }
     Ok(lines.join("\n"))
+}
+
+/// Writes a crash report to a new folder under the game's data folder
+/// (`crash-reports/<UTC date and time>`) and shows it in the system's file manager, for the
+/// player to zip and send: the last game session's log (`game-log.txt`), the game's settings
+/// (`user.ini`, when there are any) and what it ran on (`system.txt`). Returns the folder.
+#[tauri::command]
+fn save_crash_report(app: AppHandle) -> Result<String, String> {
+    let log = last_game_launch_log_text(&app)?;
+    let config_path = get_config_path()?;
+    let data_dir = config_path
+        .parent()
+        .ok_or_else(|| "Could not find the game's data folder".to_string())?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let reports = data_dir.join("crash-reports");
+    let mut folder = reports.join(utc_stamp(now));
+    let mut n = 1;
+    while folder.exists() {
+        n += 1;
+        folder = reports.join(format!("{}-{n}", utc_stamp(now)));
+    }
+    let fail = |what: &str, e: io::Error| format!("Could not write the crash report's {what}: {e}");
+    std::fs::create_dir_all(&folder).map_err(|e| fail("folder", e))?;
+    std::fs::write(folder.join("game-log.txt"), log).map_err(|e| fail("log", e))?;
+    if config_path.exists() {
+        std::fs::copy(&config_path, folder.join("user.ini")).map_err(|e| fail("settings", e))?;
+    }
+    let install_path = get_installation_path_internal().ok();
+    let game_version = install_path
+        .as_deref()
+        .and_then(|path| get_game_version_internal(path).ok());
+    let system = [
+        "Limit Theory Redux crash report".to_string(),
+        format!("Saved: {} UTC", utc_stamp(now)),
+        format!("Launcher: {}", app.package_info().version),
+        format!("Game: {}", game_version.as_deref().unwrap_or("unknown")),
+        format!(
+            "OS: {} ({}, {})",
+            std::env::consts::OS,
+            std::env::consts::FAMILY,
+            std::env::consts::ARCH
+        ),
+    ]
+    .join("\n");
+    std::fs::write(folder.join("system.txt"), system + "\n")
+        .map_err(|e| fail("system details", e))?;
+    app.opener().reveal_item_in_dir(&folder).map_err(|e| {
+        format!(
+            "The crash report is in {}, but its folder could not be opened: {e}",
+            display_path(&folder)
+        )
+    })?;
+    Ok(display_path(&folder))
+}
+
+/// `seconds` since the Unix epoch as a UTC date and time a file name can hold:
+/// `YYYY-MM-DD_HH-MM-SS`.
+fn utc_stamp(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    // The proleptic Gregorian date of a day count (Howard Hinnant's `civil_from_days`).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}_{:02}-{:02}-{:02}",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 #[cfg(windows)]
@@ -1540,10 +1624,23 @@ fn main() {
             launch_game,
             dismiss_game_startup,
             get_last_game_launch_log,
+            save_crash_report,
             download_game
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri applications");
+}
+
+#[cfg(test)]
+mod crash_report_tests {
+    use super::utc_stamp;
+
+    #[test]
+    fn stamps_seconds_as_a_utc_date_and_time() {
+        assert_eq!(utc_stamp(0), "1970-01-01_00-00-00");
+        assert_eq!(utc_stamp(951_782_400), "2000-02-29_00-00-00");
+        assert_eq!(utc_stamp(1_798_210_799), "2026-12-25_14-59-59");
+    }
 }
 
 #[cfg(test)]
