@@ -1142,10 +1142,11 @@ async fn download_game(
     let mut downloaded: u64 = 0;
     let mut stream = response.bytes_stream();
 
-    let mut speed_calculator = speed_calc::SpeedCalculator::new(5000);
-    let mut start_time = std::time::Instant::now();
-    let mut last_speed_emit_time = std::time::Instant::now();
-    let mut last_downloaded = 0_u64;
+    // The progress and the speed (bytes a second over the last 3 s) go to the window four times a
+    // second, and once more at the end.
+    let mut speed_calculator = speed_calc::SpeedCalculator::new(Duration::from_secs(3));
+    let mut last_emit = Instant::now();
+    speed_calculator.record(last_emit, 0);
 
     let Some(main_window) = app.get_webview_window("main") else {
         return Ok(());
@@ -1163,33 +1164,22 @@ async fn download_game(
             return Err("Download exceeded the declared size".to_string());
         }
 
-        let progress = (downloaded as f64 / total_size as f64) * 100.0;
-        let elapsed_time = start_time.elapsed().as_secs_f64();
-
-        main_window
-            .emit("download-progress", progress)
-            .map_err(|e| e.to_string())?;
-
-        if elapsed_time > 0.0 {
-            let speed = ((downloaded - last_downloaded) as f64 / 1024.0) / elapsed_time;
-            speed_calculator.add_speed(speed);
-            let average_speed = speed_calculator.average_speed();
-
-            if last_speed_emit_time.elapsed() > std::time::Duration::new(0, 250000000) {
-                println!(
-                        "Downloaded: {} | Total size: {} | Progress: {:.2}% | Average Download speed: {:.2} KB/s",
-                        downloaded, total_size, progress, average_speed
-                    );
-
-                main_window
-                    .emit("download-speed", average_speed)
-                    .map_err(|e| e.to_string())?;
-
-                last_speed_emit_time = std::time::Instant::now();
-            }
-
-            last_downloaded = downloaded;
-            start_time = std::time::Instant::now();
+        let now = Instant::now();
+        speed_calculator.record(now, downloaded);
+        if now.duration_since(last_emit) >= Duration::from_millis(250) || downloaded == total_size {
+            let progress = (downloaded as f64 / total_size as f64) * 100.0;
+            let speed = speed_calculator.bytes_per_second();
+            println!(
+                "Downloaded: {downloaded} | Total size: {total_size} | Progress: {progress:.2}% | Speed: {:.2} MB/s",
+                speed / 1e6
+            );
+            main_window
+                .emit("download-progress", progress)
+                .map_err(|e| e.to_string())?;
+            main_window
+                .emit("download-speed", speed)
+                .map_err(|e| e.to_string())?;
+            last_emit = now;
         }
     }
 

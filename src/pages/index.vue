@@ -267,7 +267,7 @@ const gameInstalled = ref(false);
 const gameAvailableStates = ref(["LTheoryRedux"]);
 const gameSelectedState = ref("LTheoryRedux");
 const gameDownloadUpdateProgress = ref(0);
-const gameDownloadUpdateSpeed = ref(0);
+const gameDownloadUpdateSpeed = ref(0); // bytes a second
 const gameDownloadUpdateInstalling = ref(false);
 const gameDownloadUpdateExtracting = ref(false);
 const gameDownloadUpdateExtractingFilesRemaining = ref(0);
@@ -344,9 +344,11 @@ const downloadStatus = computed(() => {
   if (gameDownloadUpdateExtracting.value) {
     return `Extracting ${gameDownloadUpdateExtractingFilesRemaining.value} files`;
   }
-  return gameDownloadUpdateSpeed.value > 0
-    ? `Downloading at ${gameDownloadUpdateSpeed.value.toFixed(1)} MB/s`
-    : "Starting download…";
+  const bytesPerSecond = gameDownloadUpdateSpeed.value;
+  if (bytesPerSecond <= 0) return "Starting download…";
+  return bytesPerSecond >= 1e6
+    ? `Downloading at ${(bytesPerSecond / 1e6).toFixed(1)} MB/s`
+    : `Downloading at ${Math.max(1, Math.round(bytesPerSecond / 1e3))} KB/s`;
 });
 
 onMounted(async () => {
@@ -405,7 +407,7 @@ function applyPreviewState(state: string) {
     case "downloading":
       gameDownloadUpdateInstalling.value = true;
       gameDownloadUpdateProgress.value = 64;
-      gameDownloadUpdateSpeed.value = 18.6;
+      gameDownloadUpdateSpeed.value = 18.6e6;
       break;
     case "extracting":
       gameDownloadUpdateInstalling.value = true;
@@ -476,7 +478,8 @@ async function registerDownloadListeners() {
       gameDownloadUpdateProgress.value = event.payload;
     }),
     await listen<NumericEvent["payload"]>("download-speed", (event) => {
-      gameDownloadUpdateSpeed.value = Math.floor((event.payload / 1024) * 10) / 10;
+      // Bytes a second
+      gameDownloadUpdateSpeed.value = event.payload;
     }),
     await listen("download-extracting", () => {
       gameDownloadUpdateExtracting.value = true;
