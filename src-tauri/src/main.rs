@@ -1529,7 +1529,44 @@ fn replace_installation(staging_path: &Path, installation_path: &Path) -> Result
     Ok(())
 }
 
+/// The window opens by itself after this long when the page hasn't shown it.
+const WINDOW_DEADLINE: Duration = Duration::from_secs(8);
+
+/// The page shows the main window once it is up. A page that never gets there must not leave the
+/// launcher running without a window.
+fn show_window_without_page(window: WebviewWindow) {
+    thread::spawn(move || {
+        thread::sleep(WINDOW_DEADLINE);
+        // Hidden by a launch: the page was up, and the window comes back when the game ends.
+        let coordinator = window.state::<LaunchCoordinator>();
+        let starting = coordinator
+            .pending
+            .lock()
+            .is_ok_and(|pending| pending.window_label.is_some());
+        let started = coordinator
+            .last_log
+            .lock()
+            .is_ok_and(|log| log.state.is_some());
+        if !starting && !started && matches!(window.is_visible(), Ok(false)) {
+            eprintln!("The launcher's page is not up yet, showing its window without it");
+            let _ = window.show();
+        }
+    });
+}
+
+/// WebKitGTK's DMA-BUF renderer crashes with some graphics drivers. The player's own setting stays.
+#[cfg(target_os = "linux")]
+fn avoid_dmabuf_renderer() {
+    const VARIABLE: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+    if std::env::var_os(VARIABLE).is_none() {
+        std::env::set_var(VARIABLE, "1");
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    avoid_dmabuf_renderer();
+
     tauri::Builder::default()
         .manage(LaunchCoordinator::default())
         .setup(|app| {
@@ -1579,6 +1616,7 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_nanos(1));
                 }
             });
+            show_window_without_page(main_window);
 
             Ok(())
         })

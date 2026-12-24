@@ -11,7 +11,7 @@
 
     <template v-else>
     <video
-      v-if="dynamicBackground"
+      v-if="dynamicBackground && videoPlays"
       class="absolute inset-0 -z-30 h-full w-full object-cover"
       :src="backgroundVideo"
       autoplay
@@ -19,6 +19,7 @@
       muted
       playsinline
       @loadedmetadata="slowBackgroundVideo"
+      @error="videoPlays = false"
     />
     <img
       v-else
@@ -50,7 +51,7 @@
 
     <NuxtPage class="relative" />
 
-    <div class="absolute right-[18px] bottom-4 z-10 max-[820px]:right-auto max-[820px]:bottom-3.5 max-[820px]:left-[15px]">
+    <div v-if="videoPlays" class="absolute right-[18px] bottom-4 z-10 max-[820px]:right-auto max-[820px]:bottom-3.5 max-[820px]:left-[15px]">
       <UiToggle v-model="dynamicBackground" label="Animated background" />
     </div>
 
@@ -93,6 +94,12 @@ const runningInTauri = isTauri();
 const appWindow = runningInTauri ? getCurrentWindow() : undefined;
 const isLiveStartupWindow = runningInTauri && appWindow?.label.startsWith("game-startup-");
 const dynamicBackground = ref(readBoolean("dynamicBackground", true));
+// Where the background video doesn't play, the still picture shows. On Linux it must not even be loaded
+// then: WebKitGTK without GStreamer's plugins crashes on it, and the page with it.
+const videoPlays = ref(
+  !navigator.userAgent.includes("Linux")
+    || document.createElement("video").canPlayType('video/mp4; codecs="hev1.1.6.L150.90"') !== "",
+);
 const windowMaximized = ref(false);
 const launcherUpdateProgress = ref(0);
 const launcherUpdateDownloading = ref(false);
