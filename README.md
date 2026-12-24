@@ -77,3 +77,7 @@ cd src-tauri
 cargo check
 cargo audit --no-fetch
 ```
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). The copyright notice is in [NOTICE](NOTICE).
