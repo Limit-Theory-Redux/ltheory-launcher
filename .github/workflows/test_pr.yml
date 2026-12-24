@@ -63,7 +63,9 @@ jobs:
 
   linux-window:
     # The AppImage opens its window and keeps its page on a system with none of WebKit's or GStreamer's packages.
+    # It needs the Linux package only, whatever became of the other systems' builds.
     needs: build-tauri
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
